@@ -1,0 +1,249 @@
+diff --git a/IR_RX.c b/IR_RX.c
+index 7ab8231..6c572e8 100644
+--- a/IR_RX.c
++++ b/IR_RX.c
+@@ -1759,9 +1759,11 @@ uint8_t IR_AutoDetector(void)
+   uint8_t n, i, t, old, now, proto, ok, held;
+   uint16_t idle = 0;
+   uint16_t seconds = 0;
++  uint16_t samples;                    /* samples taken (50us steps) */
+   uint16_t lamp = 0;                   /* IR lamp off timer (100us steps) */
+ 
+   IR_DDR &= ~(1 << IR_DATA);
++  IR_PORT |= (1 << IR_DATA);           /* pull-up: idle high without receiver */
+ 
+   for (;;)
+   {
+@@ -1770,10 +1772,13 @@ uint8_t IR_AutoDetector(void)
+       n = 0;
+       t = 0;
+       old = 0;
++      samples = 0;
+ 
+-      /* 50 us sampling: leader + 32 data pulse/pause pairs. */
+-      while ((n < 66) && (t < 240))
++      /* 50 us sampling: leader + 32 data pulse/pause pairs.
++         A frame takes < 70ms, so give up after 80ms (permanent noise). */
++      while ((n < 66) && (t < 240) && (samples < 1600))
+       {
++        samples++;
+         now = (IR_PIN & (1 << IR_DATA)) ? 1 : 0;
+         if (now == old)
+         {
+@@ -1785,7 +1790,7 @@ uint8_t IR_AutoDetector(void)
+              the boost converters), real IR marks/spaces are >= 450us */
+           if (n == 0)
+           {
+-            t = 240;                   /* noise instead of a leader: abort */
++            break;                     /* noise instead of a leader: abort */
+           }
+           else
+           {
+@@ -1806,7 +1811,10 @@ uint8_t IR_AutoDetector(void)
+         wdt_reset();
+       }
+ 
+-      if (n < 4) continue;             /* just noise, not a frame */
++      /* Line stuck low or noisy: skip decoding, but don't skip the button,
++         the battery check and the auto-off timer below. */
++      idle += samples / 2;             /* time spent sampling (100us steps) */
++      if (n < 4) goto controls;        /* just noise, not a frame */
+ 
+       TC1_ShowIRActivity(1);           /* IR lamp on */
+       lamp = 3000;                     /* off after 300ms (100us steps) */
+@@ -1857,9 +1865,10 @@ uint8_t IR_AutoDetector(void)
+       }
+ 
+       /* frame not decoded (partial repeat frame, noise): ignore it */
+-      continue;
+     }
+ 
++controls:
++
+     /* switch IR activity lamp off after 300ms without IR */
+     if (lamp)
+     {
+diff --git a/Makefile b/Makefile
+index 76ce978..e8a99b8 100644
+--- a/Makefile
++++ b/Makefile
+@@ -26,6 +26,8 @@ PROJECT = ComponentTester
+ TARGET = lgt8f328p
+ ifeq (${TARGET},lgt8f328p)
+   MCU = atmega328
++  # 32k flash minus 2k used by the emulated EEPROM
++  FLASH_MAX = 30720
+ else
+   MCU = ${TARGET}
+ endif
+@@ -215,6 +217,10 @@ $(NAME): ${OBJECTS}
+ size: ${NAME}
+ 	@echo
+ 	@avr-size $<
++ifeq (${TARGET},lgt8f328p)
++	@avr-size $< | awk 'NR == 2 && $$1 + $$2 > ${FLASH_MAX} \
++	  { print "ERROR: firmware exceeds ${FLASH_MAX} bytes and would overwrite the emulated EEPROM"; exit 1 }'
++endif
+ 
+ 
+ #
+diff --git a/cap.c b/cap.c
+index e1106ae..cd5fa52 100644
+--- a/cap.c
++++ b/cap.c
+@@ -1172,9 +1172,17 @@ uint8_t SmallCap(Capacitor_Type *Cap)
+   /* set up analog comparator */
+   ADCSRB = (1 << ACME);                 /* use ADC multiplexer as negative input */
+   ACSR = (1 << ACBG) | (1 << ACIC);     /* use bandgap as positive input, trigger Timer1 */
++  #ifdef LGT_DACON
++  /* The comparator's reference is the DAC driven by the internal reference:
++     select that reference and keep the ADC enabled. */
++  ADMUX = ADC_REF_BANDGAP | Probes.Ch_1;
++  Cfg.Ref = ADC_REF_BANDGAP;            /* next ReadU() has to settle */
++  ADCSRA = (1 << ADEN) | ADC_CLOCK_DIV;
++  #else
+   ADMUX = ADC_REF_VCC | Probes.Ch_1;    /* switch ADC multiplexer to probe 1 */
+                                         /* and set AREF to Vcc */
+   ADCSRA = ADC_CLOCK_DIV;               /* disable ADC, but keep clock dividers */
++  #endif
+   wait200us();
+ 
+   /* set up timer */
+@@ -1388,7 +1396,7 @@ uint8_t SmallCap(Capacitor_Type *Cap)
+          TempLong /= Ticks2;                 /* / U_c_bandgap */
+ 
+          NV.RefOffset += (int8_t)TempLong;   /* update offset */
+-         Ticks += (int8_t)Value;             /* update local U_bandgap */
++         Ticks += (int8_t)TempLong;          /* update local U_bandgap */
+        }
+ 
+ 
+diff --git a/config_lgt8f328p.h b/config_lgt8f328p.h
+index fa69a55..ce8af36 100644
+--- a/config_lgt8f328p.h
++++ b/config_lgt8f328p.h
+@@ -250,6 +250,9 @@
+ #define ADC_RAW10             (ADCW >> 2)    /* raw reading scaled to 10 bit */
+ #define LGT_IVREF             1024           /* internal reference (mV) */
+ #define LGT_VCAL              _SFR_MEM8(0xC8)     /* reference calibration */
++#define LGT_DACON             _SFR_MEM8(0xA0)     /* DAC control */
++#define LGT_DALR              _SFR_MEM8(0xA1)     /* DAC data */
++#define LGT_DAC_IVREF         0b00001010          /* DACEN, internal reference */
+ #define LGT_VCAL1             _SFR_MEM8(0xCD)     /* factory value for 1.024V */
+ 
+ /* ADC MUX channel: internal 1.1V bandgap reference */
+diff --git a/inductor.c b/inductor.c
+index 63077e4..f6a3c79 100644
+--- a/inductor.c
++++ b/inductor.c
+@@ -181,7 +181,11 @@ uint8_t MeasureInductance(uint32_t *Time, uint8_t Mode)
+   }
+ 
+   /* set up analog comparator */
++  #ifdef LGT_DACON
++  ADCSRA = (1 << ADEN) | ADC_CLOCK_DIV; /* keep ADC enabled (see SmallCap()) */
++  #else
+   ADCSRA = ADC_CLOCK_DIV;               /* disable ADC, but keep clock dividers */
++  #endif
+   ADCSRB = (1 << ACME);                 /* use ADC multiplexer as negative input */
+   ADMUX = ADC_REF_BANDGAP | Probes.Ch_2;     /* switch ADC multiplexer to probe-2 */
+                                         /* and set AREF to bandgap reference */
+diff --git a/main.c b/main.c
+index e6247a0..28f7fa9 100644
+--- a/main.c
++++ b/main.c
+@@ -1808,6 +1808,10 @@ void CheckVoltageRefs(void)
+   /* LGT8F328P: factory calibrated internal 1.024V reference, which
+      can't be measured via the ADC (channel 0x0e is AGND) */
+   LGT_VCAL = LGT_VCAL1;                      /* load calibration for 1.024V */
++  /* ACBG selects the DAC output, not a bandgap reference: make the DAC
++     output the 1.024V reference (keep DAOE off, PD4 is the display's SDA) */
++  LGT_DALR = 255;                            /* V_ref * 256/256 */
++  LGT_DACON = LGT_DAC_IVREF;                 /* enable DAC */
+   Cfg.Bandgap = LGT_IVREF + NV.RefOffset;    /* reference voltage (mV) */
+   #else
+   Cfg.Bandgap = ReadU(ADC_CHAN_BANDGAP);     /* dummy read for bandgap stabilization */
+@@ -2054,7 +2058,9 @@ int main(void)
+   #endif
+ 
+   /* catch watchdog */  
++  #ifndef __LGT8FX8P__
+   Test = (MCUSR & (1 << WDRF));         /* save watchdog flag */
++  #endif
+   MCUSR &= ~(1 << WDRF);                /* reset watchdog flag */
+   wdt_disable();                        /* disable watchdog */
+ 
+@@ -2121,6 +2127,7 @@ int main(void)
+    *    tester simply loses power.
+    */
+ 
++  #ifndef __LGT8FX8P__   /* early startup code has already cleared MCUSR */
+   if (Test)
+   {
+     /* Display was initialized before but some global variables in the driver
+@@ -2143,6 +2150,7 @@ int main(void)
+ 
+     return 0;                           /* exit program */
+   }
++  #endif
+ 
+ 
+   /*
+diff --git a/semi.c b/semi.c
+index b5ec7d5..9555d6c 100644
+--- a/semi.c
++++ b/semi.c
+@@ -1459,16 +1459,16 @@ void CheckDepletionModeFET(uint16_t U_Rl)
+        *    a low V_BE
+        *  - measure V_BE
+        *  - voltage drop across RiH at emitter is about 150mV
+-       *  - assumes: probe-1 = C / probe-2 = E / probe-3 = B
++       *  - assumes: probe-1 = E / probe-2 = C / probe-3 = B
+        *  - PNP
+        */
+ 
+       /* get base voltage when base is pulled down by Rl */
+-      /* set probes: Gnd -- Rl -- probe-3 / probe-2 -- Vcc / probe-1 -- HiZ */
++      /* set probes: Gnd -- Rl -- probe-3 / probe-1 -- Vcc / probe-2 -- HiZ */
+       R_DDR = Probes.Rl_3;                   /* switch to Rl */
+       R_PORT = 0;                            /* pull down base by Rl */
+-      ADC_DDR = Probes.Pin_2;
+-      ADC_PORT = Probes.Pin_2;               /* pull up emitter directly */
++      ADC_DDR = Probes.Pin_1;
++      ADC_PORT = Probes.Pin_1;               /* pull up emitter directly */
+       U_1 = ReadU_20ms(Probes.Ch_3);         /* get voltage at base */
+       ADC_PORT = 0;
+ 
+diff --git a/tc1_ui.c b/tc1_ui.c
+index e87851d..d19dbd2 100644
+--- a/tc1_ui.c
++++ b/tc1_ui.c
+@@ -633,6 +633,11 @@ uint8_t TC1_MainMenu(void)
+   }
+ 
+   LCD_Clear();
++
++  /* KEY_LONG is reported while the button is still pressed: wait for its
++     release, otherwise the selected tool takes it as a key press */
++  while (!(BUTTON_PIN & (1 << TEST_BUTTON))) MilliSleep(10);
++
+   return Sel;
+ }
+ 
+diff --git a/user.c b/user.c
+index e5ed025..504e41e 100644
+--- a/user.c
++++ b/user.c
+@@ -1667,6 +1667,12 @@ void MainMenu(void)
+   {
+     Flag = SelfAdjustment();
+     if (Flag) ManageAdjustmentStorage(STORAGE_SAVE, 1);
++    else                           /* failed or aborted: nothing saved */
++    {
++      LCD_Clear();
++      Display_EEString(Error_str);
++      MilliSleep(1500);
++    }
+   }
+   #ifdef HW_ZENER
+   else if (ID == MENUITEM_ZENER)
